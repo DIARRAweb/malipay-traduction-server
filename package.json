@@ -1,0 +1,28 @@
+{
+  "name": "server-malipay-traduction",
+  "version": "1.0.0",
+  "description": "Serveur sécurisé de traduction automatique de MaliPay avec Google Cloud Translation.",
+  "main": "malipay-translation-server.js",
+  "scripts": {
+    "start": "node malipay-translation-server.js"
+  },
+  "keywords": [
+    "malipay",
+    "translation",
+    "google-cloud",
+    "nodejs",
+    "render"
+  ],
+  "author": "Idrissa DIARRA",
+  "license": "ISC",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@google-cloud/translate": "^9.4.2",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1"
+  }
+}
