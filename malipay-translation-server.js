@@ -4,6 +4,14 @@
 =====================================================
 MALIPAY — SERVEUR DE TRADUCTION
 Google Cloud Translation Advanced v3
+
+Fonctions disponibles :
+- Vérification du serveur
+- Liste dynamique des langues
+- Détection automatique d’une langue
+- Traduction d’un ou plusieurs textes
+- Cache temporaire des traductions
+- Protection contre les requêtes abusives
 =====================================================
 */
 
@@ -11,6 +19,7 @@ require("dotenv").config();
 
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
 const express = require("express");
 const cors = require("cors");
 
@@ -39,15 +48,62 @@ const LOCATION =
     process.env.GOOGLE_CLOUD_LOCATION || "global"
   ).trim();
 
+const NODE_ENV =
+  String(
+    process.env.NODE_ENV || "development"
+  )
+    .trim()
+    .toLowerCase();
+
+const PARENT =
+  `projects/${PROJECT_ID}/locations/${LOCATION}`;
+
 /*
 =====================================================
-VALIDATION DES VARIABLES OBLIGATOIRES
+LIMITES INTERNES MALIPAY
+
+Ce sont nos propres protections.
+=====================================================
+*/
+
+const MAX_TEXTS_PER_REQUEST = 50;
+
+const MAX_CHARACTERS_PER_TEXT = 5000;
+
+const MAX_TOTAL_CHARACTERS = 30000;
+
+const MAX_LANGUAGE_CODE_LENGTH = 20;
+
+const TRANSLATION_CACHE_TTL =
+  24 * 60 * 60 * 1000;
+
+const LANGUAGE_CACHE_TTL =
+  24 * 60 * 60 * 1000;
+
+const MAX_TRANSLATION_CACHE_ENTRIES = 5000;
+
+const RATE_LIMIT_WINDOW =
+  60 * 1000;
+
+const RATE_LIMIT_MAX_REQUESTS = 120;
+
+/*
+=====================================================
+VALIDATION DE LA CONFIGURATION
 =====================================================
 */
 
 if (!PROJECT_ID) {
   console.error(
-    "❌ GOOGLE_CLOUD_PROJECT_ID est absent du fichier .env."
+    "❌ GOOGLE_CLOUD_PROJECT_ID est absent."
+  );
+
+  process.exit(1);
+}
+
+if (!LOCATION) {
+  console.error(
+    "❌ GOOGLE_CLOUD_LOCATION est absent."
   );
 
   process.exit(1);
@@ -57,28 +113,25 @@ if (!PROJECT_ID) {
 =====================================================
 AUTHENTIFICATION GOOGLE CLOUD
 
-Deux méthodes sont acceptées :
+Méthode locale :
+GOOGLE_APPLICATION_CREDENTIALS
 
-1. Développement local :
-   GOOGLE_APPLICATION_CREDENTIALS
-   pointe vers le fichier JSON local.
-
-2. Production Render :
-   GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON
-   contient directement le JSON complet.
+Méthode Render :
+GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON
 =====================================================
 */
 
 function createTranslationClient() {
   const serviceAccountJson =
     String(
-      process.env.GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON || ""
+      process.env
+        .GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON ||
+      ""
     ).trim();
 
   /*
   ===============================================
-  MÉTHODE RENDER :
-  JSON complet placé dans une variable secrète.
+  PRODUCTION RENDER
   ===============================================
   */
 
@@ -88,9 +141,10 @@ function createTranslationClient() {
     try {
       serviceAccount =
         JSON.parse(serviceAccountJson);
+
     } catch (error) {
       console.error(
-        "❌ GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON ne contient pas un JSON valide."
+        "❌ GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON n’est pas un JSON valide."
       );
 
       console.error(
@@ -101,31 +155,13 @@ function createTranslationClient() {
       process.exit(1);
     }
 
-    if (
-      serviceAccount.type !== "service_account" ||
-      !serviceAccount.client_email ||
-      !serviceAccount.private_key
-    ) {
-      console.error(
-        "❌ Le compte de service Google Cloud placé dans Render est incomplet."
-      );
-
-      process.exit(1);
-    }
-
-    if (
-      serviceAccount.project_id &&
-      serviceAccount.project_id !== PROJECT_ID
-    ) {
-      console.error(
-        "❌ Le compte de service Render n’appartient pas au projet Google Cloud configuré."
-      );
-
-      process.exit(1);
-    }
+    validateServiceAccount(
+      serviceAccount,
+      "Render"
+    );
 
     console.log(
-      `✅ Authentification Google chargée depuis la variable Render : ${serviceAccount.client_email}`
+      `✅ Authentification Google chargée depuis Render : ${serviceAccount.client_email}`
     );
 
     return new TranslationServiceClient({
@@ -143,14 +179,15 @@ function createTranslationClient() {
 
   /*
   ===============================================
-  MÉTHODE LOCALE :
-  Fichier JSON indiqué dans le fichier .env.
+  DÉVELOPPEMENT LOCAL
   ===============================================
   */
 
   const configuredCredentialsPath =
     String(
-      process.env.GOOGLE_APPLICATION_CREDENTIALS || ""
+      process.env
+        .GOOGLE_APPLICATION_CREDENTIALS ||
+      ""
     ).trim();
 
   if (!configuredCredentialsPath) {
@@ -159,11 +196,11 @@ function createTranslationClient() {
     );
 
     console.error(
-      "Ajoute GOOGLE_APPLICATION_CREDENTIALS dans .env pour le test local."
+      "Local : GOOGLE_APPLICATION_CREDENTIALS"
     );
 
     console.error(
-      "Ou ajoute GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON dans Render."
+      "Render : GOOGLE_CLOUD_SERVICE_ACCOUNT_JSON"
     );
 
     process.exit(1);
@@ -183,7 +220,7 @@ function createTranslationClient() {
     )
   ) {
     console.error(
-      "❌ Le fichier d’identification Google Cloud est introuvable."
+      "❌ Le fichier Google Cloud local est introuvable."
     );
 
     console.error(
@@ -208,7 +245,7 @@ function createTranslationClient() {
 
   } catch (error) {
     console.error(
-      "❌ Le fichier JSON Google Cloud local est illisible ou invalide."
+      "❌ Le fichier Google Cloud local est illisible."
     );
 
     console.error(
@@ -219,33 +256,10 @@ function createTranslationClient() {
     process.exit(1);
   }
 
-  if (
-    localServiceAccount.type !== "service_account" ||
-    !localServiceAccount.client_email ||
-    !localServiceAccount.private_key
-  ) {
-    console.error(
-      "❌ Le fichier de compte de service Google Cloud local est incomplet."
-    );
-
-    process.exit(1);
-  }
-
-  if (
-    localServiceAccount.project_id &&
-    localServiceAccount.project_id !== PROJECT_ID
-  ) {
-    console.error(
-      "❌ Le fichier de compte de service local n’appartient pas au projet configuré."
-    );
-
-    process.exit(1);
-  }
-
-  /*
-  Google utilise automatiquement le chemin absolu
-  configuré dans cette variable.
-  */
+  validateServiceAccount(
+    localServiceAccount,
+    "local"
+  );
 
   process.env.GOOGLE_APPLICATION_CREDENTIALS =
     absoluteCredentialsPath;
@@ -259,8 +273,108 @@ function createTranslationClient() {
   });
 }
 
+function validateServiceAccount(
+  serviceAccount,
+  source
+) {
+  if (
+    !serviceAccount ||
+    serviceAccount.type !==
+      "service_account" ||
+    !serviceAccount.client_email ||
+    !serviceAccount.private_key
+  ) {
+    console.error(
+      `❌ Le compte de service Google Cloud ${source} est incomplet.`
+    );
+
+    process.exit(1);
+  }
+
+  if (
+    serviceAccount.project_id &&
+    serviceAccount.project_id !==
+      PROJECT_ID
+  ) {
+    console.error(
+      `❌ Le compte de service ${source} n’appartient pas au projet ${PROJECT_ID}.`
+    );
+
+    process.exit(1);
+  }
+}
+
 const translationClient =
   createTranslationClient();
+
+/*
+=====================================================
+CORS
+=====================================================
+*/
+
+function getAllowedOrigins() {
+  const configuredOrigins =
+    String(
+      process.env.ALLOWED_ORIGINS || ""
+    )
+      .split(",")
+      .map(origin => origin.trim())
+      .filter(Boolean);
+
+  const defaultOrigins = [
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://diarraweb.github.io"
+  ];
+
+  return new Set([
+    ...defaultOrigins,
+    ...configuredOrigins
+  ]);
+}
+
+const allowedOrigins =
+  getAllowedOrigins();
+
+const corsOptions = {
+  origin(origin, callback) {
+    /*
+    Autorise :
+    - les requêtes sans Origin ;
+    - les outils de test ;
+    - les origines explicitement permises.
+    */
+
+    if (
+      !origin ||
+      allowedOrigins.has(origin)
+    ) {
+      return callback(null, true);
+    }
+
+    return callback(
+      new Error(
+        "Cette origine n’est pas autorisée par le serveur MaliPay Translation."
+      )
+    );
+  },
+
+  methods: [
+    "GET",
+    "POST",
+    "OPTIONS"
+  ],
+
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization"
+  ],
+
+  optionsSuccessStatus: 204
+};
 
 /*
 =====================================================
@@ -270,32 +384,428 @@ MIDDLEWARES EXPRESS
 
 app.disable("x-powered-by");
 
-app.use(
-  cors({
-    origin: true,
+app.use(cors(corsOptions));
 
-    methods: [
-      "GET",
-      "POST",
-      "OPTIONS"
-    ],
-
-    allowedHeaders: [
-      "Content-Type",
-      "Authorization"
-    ]
-  })
+app.options(
+  /.*/,
+  cors(corsOptions)
 );
 
 app.use(
   express.json({
-    limit: "100kb"
+    limit: "200kb",
+    strict: true
   })
 );
 
 /*
 =====================================================
-PAGE D’ACCUEIL DU SERVEUR
+PROTECTION SIMPLE CONTRE LES ABUS
+=====================================================
+*/
+
+const requestCounters =
+  new Map();
+
+function getClientIdentifier(req) {
+  return String(
+    req.headers["x-forwarded-for"] ||
+    req.ip ||
+    "unknown"
+  )
+    .split(",")[0]
+    .trim();
+}
+
+function translationRateLimiter(
+  req,
+  res,
+  next
+) {
+  const clientId =
+    getClientIdentifier(req);
+
+  const now =
+    Date.now();
+
+  let counter =
+    requestCounters.get(clientId);
+
+  if (
+    !counter ||
+    now - counter.startedAt >
+      RATE_LIMIT_WINDOW
+  ) {
+    counter = {
+      startedAt: now,
+      count: 0
+    };
+  }
+
+  counter.count += 1;
+
+  requestCounters.set(
+    clientId,
+    counter
+  );
+
+  if (
+    counter.count >
+    RATE_LIMIT_MAX_REQUESTS
+  ) {
+    return res.status(429).json({
+      ok: false,
+
+      error:
+        "Trop de demandes de traduction. Réessaie dans quelques instants."
+    });
+  }
+
+  return next();
+}
+
+app.use(
+  "/api/translation",
+  translationRateLimiter
+);
+
+/*
+=====================================================
+NETTOYAGE AUTOMATIQUE DU RATE LIMITER
+=====================================================
+*/
+
+setInterval(() => {
+  const now =
+    Date.now();
+
+  for (
+    const [
+      clientId,
+      counter
+    ] of requestCounters
+  ) {
+    if (
+      now - counter.startedAt >
+      RATE_LIMIT_WINDOW * 2
+    ) {
+      requestCounters.delete(
+        clientId
+      );
+    }
+  }
+}, RATE_LIMIT_WINDOW).unref();
+
+/*
+=====================================================
+CACHE TEMPORAIRE
+=====================================================
+*/
+
+const translationCache =
+  new Map();
+
+const languagesCache =
+  new Map();
+
+function createTranslationCacheKey({
+  text,
+  sourceLanguage,
+  targetLanguage,
+  mimeType
+}) {
+  const value =
+    JSON.stringify({
+      text,
+      sourceLanguage:
+        sourceLanguage || "auto",
+      targetLanguage,
+      mimeType
+    });
+
+  return crypto
+    .createHash("sha256")
+    .update(value)
+    .digest("hex");
+}
+
+function getValidCacheValue(
+  cache,
+  key,
+  ttl
+) {
+  const entry =
+    cache.get(key);
+
+  if (!entry) {
+    return null;
+  }
+
+  if (
+    Date.now() - entry.createdAt >
+    ttl
+  ) {
+    cache.delete(key);
+
+    return null;
+  }
+
+  return entry.value;
+}
+
+function saveTranslationCache(
+  key,
+  value
+) {
+  if (
+    translationCache.size >=
+    MAX_TRANSLATION_CACHE_ENTRIES
+  ) {
+    const oldestKey =
+      translationCache
+        .keys()
+        .next()
+        .value;
+
+    if (oldestKey) {
+      translationCache.delete(
+        oldestKey
+      );
+    }
+  }
+
+  translationCache.set(key, {
+    createdAt: Date.now(),
+    value
+  });
+}
+
+/*
+=====================================================
+FONCTIONS DE NORMALISATION
+=====================================================
+*/
+
+function normalizeLanguageCode(
+  value
+) {
+  return String(value || "")
+    .trim()
+    .toLowerCase();
+}
+
+function isValidLanguageCode(
+  value
+) {
+  if (!value) {
+    return false;
+  }
+
+  if (
+    value.length >
+    MAX_LANGUAGE_CODE_LENGTH
+  ) {
+    return false;
+  }
+
+  return /^[a-z]{2,3}([_-][a-z0-9]{2,8})*$/i
+    .test(value);
+}
+
+function normalizeText(
+  value
+) {
+  if (
+    typeof value !== "string"
+  ) {
+    return "";
+  }
+
+  return value.trim();
+}
+
+function normalizeMimeType(
+  value
+) {
+  const mimeType =
+    String(
+      value || "text/plain"
+    )
+      .trim()
+      .toLowerCase();
+
+  if (
+    mimeType === "text/html"
+  ) {
+    return "text/html";
+  }
+
+  return "text/plain";
+}
+
+/*
+=====================================================
+VALIDATION DES DEMANDES DE TRADUCTION
+=====================================================
+*/
+
+function validateTranslateRequest(
+  body
+) {
+  const targetLanguage =
+    normalizeLanguageCode(
+      body?.targetLanguage
+    );
+
+  const sourceLanguage =
+    normalizeLanguageCode(
+      body?.sourceLanguage
+    );
+
+  const mimeType =
+    normalizeMimeType(
+      body?.mimeType
+    );
+
+  let texts = [];
+
+  if (
+    Array.isArray(body?.texts)
+  ) {
+    texts =
+      body.texts.map(
+        normalizeText
+      );
+
+  } else if (
+    typeof body?.text ===
+    "string"
+  ) {
+    texts = [
+      normalizeText(body.text)
+    ];
+  }
+
+  if (
+    !targetLanguage ||
+    !isValidLanguageCode(
+      targetLanguage
+    )
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error:
+        "La langue cible est absente ou invalide."
+    };
+  }
+
+  if (
+    sourceLanguage &&
+    !isValidLanguageCode(
+      sourceLanguage
+    )
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error:
+        "La langue source est invalide."
+    };
+  }
+
+  if (
+    texts.length === 0
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error:
+        "Aucun texte à traduire n’a été fourni."
+    };
+  }
+
+  if (
+    texts.length >
+    MAX_TEXTS_PER_REQUEST
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error:
+        `Maximum autorisé : ${MAX_TEXTS_PER_REQUEST} textes par requête.`
+    };
+  }
+
+  const emptyTextIndex =
+    texts.findIndex(
+      text => !text
+    );
+
+  if (
+    emptyTextIndex !== -1
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error:
+        `Le texte numéro ${emptyTextIndex + 1} est vide.`
+    };
+  }
+
+  const longTextIndex =
+    texts.findIndex(
+      text =>
+        text.length >
+        MAX_CHARACTERS_PER_TEXT
+    );
+
+  if (
+    longTextIndex !== -1
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error:
+        `Le texte numéro ${longTextIndex + 1} dépasse ${MAX_CHARACTERS_PER_TEXT} caractères.`
+    };
+  }
+
+  const totalCharacters =
+    texts.reduce(
+      (
+        total,
+        text
+      ) =>
+        total +
+        text.length,
+      0
+    );
+
+  if (
+    totalCharacters >
+    MAX_TOTAL_CHARACTERS
+  ) {
+    return {
+      valid: false,
+      status: 400,
+      error:
+        `La requête dépasse ${MAX_TOTAL_CHARACTERS} caractères au total.`
+    };
+  }
+
+  return {
+    valid: true,
+    texts,
+    targetLanguage,
+    sourceLanguage,
+    mimeType
+  };
+}
+
+/*
+=====================================================
+PAGE D’ACCUEIL
 =====================================================
 */
 
@@ -306,16 +816,28 @@ app.get("/", (req, res) => {
     service:
       "MaliPay Translation Server",
 
+    provider:
+      "Google Cloud Translation v3",
+
     message:
       "Le serveur de traduction fonctionne correctement.",
 
-    googleCloudConfigured: true,
+    routes: {
+      health:
+        "/api/translation/health",
 
-    projectId:
-      PROJECT_ID,
+      languages:
+        "/api/translation/languages?displayLanguageCode=fr",
 
-    location:
-      LOCATION
+      detect:
+        "/api/translation/detect",
+
+      translate:
+        "/api/translation/translate",
+
+      test:
+        "/api/translation/test"
+    }
   });
 });
 
@@ -337,11 +859,20 @@ app.get(
       provider:
         "Google Cloud Translation v3",
 
+      environment:
+        NODE_ENV,
+
       projectId:
         PROJECT_ID,
 
       location:
         LOCATION,
+
+      translationCacheEntries:
+        translationCache.size,
+
+      languagesCacheEntries:
+        languagesCache.size,
 
       timestamp:
         new Date().toISOString()
@@ -351,11 +882,563 @@ app.get(
 
 /*
 =====================================================
-TEST RÉEL GOOGLE CLOUD TRANSLATION
+LISTE DYNAMIQUE DES LANGUES
 
-Cette route traduit :
-"Bienvenue sur MaliPay"
-du français vers l’anglais.
+Exemple :
+GET /api/translation/languages
+GET /api/translation/languages?displayLanguageCode=fr
+=====================================================
+*/
+
+app.get(
+  "/api/translation/languages",
+  async (req, res) => {
+    try {
+      const requestedDisplayLanguage =
+        normalizeLanguageCode(
+          req.query
+            .displayLanguageCode ||
+          "fr"
+        );
+
+      const displayLanguageCode =
+        isValidLanguageCode(
+          requestedDisplayLanguage
+        )
+          ? requestedDisplayLanguage
+          : "fr";
+
+      const cacheKey =
+        `languages:${displayLanguageCode}`;
+
+      const cachedLanguages =
+        getValidCacheValue(
+          languagesCache,
+          cacheKey,
+          LANGUAGE_CACHE_TTL
+        );
+
+      if (cachedLanguages) {
+        return res.status(200).json({
+          ok: true,
+
+          fromCache: true,
+
+          displayLanguageCode,
+
+          count:
+            cachedLanguages.length,
+
+          languages:
+            cachedLanguages
+        });
+      }
+
+      const [response] =
+        await translationClient
+          .getSupportedLanguages({
+            parent: PARENT,
+
+            displayLanguageCode
+          });
+
+      const languages =
+        (
+          response.languages || []
+        )
+          .filter(
+            language =>
+              language.languageCode &&
+              language.supportTarget
+          )
+          .map(language => ({
+            code:
+              language.languageCode,
+
+            name:
+              language.displayName ||
+              language.languageCode,
+
+            supportsSource:
+              Boolean(
+                language.supportSource
+              ),
+
+            supportsTarget:
+              Boolean(
+                language.supportTarget
+              )
+          }))
+          .sort(
+            (
+              firstLanguage,
+              secondLanguage
+            ) =>
+              firstLanguage.name
+                .localeCompare(
+                  secondLanguage.name,
+                  displayLanguageCode,
+                  {
+                    sensitivity:
+                      "base"
+                  }
+                )
+          );
+
+      languagesCache.set(
+        cacheKey,
+        {
+          createdAt:
+            Date.now(),
+
+          value:
+            languages
+        }
+      );
+
+      return res.status(200).json({
+        ok: true,
+
+        fromCache: false,
+
+        displayLanguageCode,
+
+        count:
+          languages.length,
+
+        languages
+      });
+
+    } catch (error) {
+      console.error(
+        "❌ Erreur lors du chargement des langues :",
+        error
+      );
+
+      return res.status(500).json({
+        ok: false,
+
+        error:
+          "Impossible de charger les langues disponibles.",
+
+        details:
+          NODE_ENV ===
+          "development"
+            ? error.message
+            : undefined
+      });
+    }
+  }
+);
+
+/*
+=====================================================
+DÉTECTION AUTOMATIQUE DE LA LANGUE
+
+POST /api/translation/detect
+
+{
+  "text": "Bonjour MaliPay"
+}
+=====================================================
+*/
+
+app.post(
+  "/api/translation/detect",
+  async (req, res) => {
+    try {
+      const text =
+        normalizeText(
+          req.body?.text
+        );
+
+      const mimeType =
+        normalizeMimeType(
+          req.body?.mimeType
+        );
+
+      if (!text) {
+        return res.status(400).json({
+          ok: false,
+
+          error:
+            "Le texte à analyser est obligatoire."
+        });
+      }
+
+      if (
+        text.length >
+        MAX_CHARACTERS_PER_TEXT
+      ) {
+        return res.status(400).json({
+          ok: false,
+
+          error:
+            `Le texte dépasse ${MAX_CHARACTERS_PER_TEXT} caractères.`
+        });
+      }
+
+      const [response] =
+        await translationClient
+          .detectLanguage({
+            parent: PARENT,
+
+            content:
+              text,
+
+            mimeType
+          });
+
+      const detections =
+        (
+          response.languages || []
+        ).map(language => ({
+          languageCode:
+            language.languageCode ||
+            "",
+
+          confidence:
+            Number(
+              language.confidence ||
+              0
+            )
+        }));
+
+      if (
+        detections.length === 0
+      ) {
+        throw new Error(
+          "Google Cloud n’a détecté aucune langue."
+        );
+      }
+
+      return res.status(200).json({
+        ok: true,
+
+        text,
+
+        detectedLanguage:
+          detections[0]
+            .languageCode,
+
+        confidence:
+          detections[0]
+            .confidence,
+
+        detections
+      });
+
+    } catch (error) {
+      console.error(
+        "❌ Erreur de détection de langue :",
+        error
+      );
+
+      return res.status(500).json({
+        ok: false,
+
+        error:
+          "La détection de langue a échoué.",
+
+        details:
+          NODE_ENV ===
+          "development"
+            ? error.message
+            : undefined
+      });
+    }
+  }
+);
+
+/*
+=====================================================
+TRADUCTION D’UN OU PLUSIEURS TEXTES
+
+POST /api/translation/translate
+
+Un texte :
+{
+  "text": "Changer la langue",
+  "sourceLanguage": "fr",
+  "targetLanguage": "en"
+}
+
+Plusieurs textes :
+{
+  "texts": [
+    "Profil",
+    "Déconnexion",
+    "Changer la langue"
+  ],
+  "sourceLanguage": "fr",
+  "targetLanguage": "en"
+}
+=====================================================
+*/
+
+app.post(
+  "/api/translation/translate",
+  async (req, res) => {
+    const validation =
+      validateTranslateRequest(
+        req.body
+      );
+
+    if (!validation.valid) {
+      return res
+        .status(validation.status)
+        .json({
+          ok: false,
+
+          error:
+            validation.error
+        });
+    }
+
+    const {
+      texts,
+      targetLanguage,
+      sourceLanguage,
+      mimeType
+    } = validation;
+
+    try {
+      /*
+      Si la langue source et la langue cible
+      sont identiques, aucun appel Google.
+      */
+
+      if (
+        sourceLanguage &&
+        sourceLanguage ===
+          targetLanguage
+      ) {
+        const unchangedResults =
+          texts.map(text => ({
+            originalText:
+              text,
+
+            translatedText:
+              text,
+
+            detectedLanguage:
+              sourceLanguage,
+
+            sourceLanguage,
+
+            targetLanguage,
+
+            fromCache:
+              false,
+
+            skipped:
+              true
+          }));
+
+        return res.status(200).json({
+          ok: true,
+
+          count:
+            unchangedResults.length,
+
+          results:
+            unchangedResults,
+
+          translation:
+            unchangedResults.length ===
+            1
+              ? unchangedResults[0]
+              : null
+        });
+      }
+
+      const results =
+        new Array(texts.length);
+
+      const missingTexts = [];
+
+      const missingIndexes = [];
+
+      /*
+      Vérification du cache.
+      */
+
+      texts.forEach(
+        (
+          text,
+          index
+        ) => {
+          const cacheKey =
+            createTranslationCacheKey({
+              text,
+              sourceLanguage,
+              targetLanguage,
+              mimeType
+            });
+
+          const cachedResult =
+            getValidCacheValue(
+              translationCache,
+              cacheKey,
+              TRANSLATION_CACHE_TTL
+            );
+
+          if (cachedResult) {
+            results[index] = {
+              ...cachedResult,
+              fromCache: true
+            };
+
+            return;
+          }
+
+          missingTexts.push(text);
+
+          missingIndexes.push({
+            index,
+            cacheKey
+          });
+        }
+      );
+
+      /*
+      Une seule demande Google pour tous
+      les textes qui ne sont pas en cache.
+      */
+
+      if (
+        missingTexts.length > 0
+      ) {
+        const request = {
+          parent: PARENT,
+
+          contents:
+            missingTexts,
+
+          mimeType,
+
+          targetLanguageCode:
+            targetLanguage
+        };
+
+        if (sourceLanguage) {
+          request.sourceLanguageCode =
+            sourceLanguage;
+        }
+
+        const [response] =
+          await translationClient
+            .translateText(request);
+
+        const googleTranslations =
+          response.translations || [];
+
+        if (
+          googleTranslations.length !==
+          missingTexts.length
+        ) {
+          throw new Error(
+            "Google Cloud n’a pas retourné toutes les traductions demandées."
+          );
+        }
+
+        googleTranslations.forEach(
+          (
+            translation,
+            responseIndex
+          ) => {
+            const {
+              index,
+              cacheKey
+            } =
+              missingIndexes[
+                responseIndex
+              ];
+
+            const originalText =
+              missingTexts[
+                responseIndex
+              ];
+
+            const result = {
+              originalText,
+
+              translatedText:
+                translation
+                  .translatedText ||
+                originalText,
+
+              detectedLanguage:
+                translation
+                  .detectedLanguageCode ||
+                sourceLanguage ||
+                "",
+
+              sourceLanguage:
+                sourceLanguage ||
+                translation
+                  .detectedLanguageCode ||
+                "",
+
+              targetLanguage,
+
+              fromCache:
+                false,
+
+              skipped:
+                false
+            };
+
+            results[index] =
+              result;
+
+            saveTranslationCache(
+              cacheKey,
+              result
+            );
+          }
+        );
+      }
+
+      return res.status(200).json({
+        ok: true,
+
+        count:
+          results.length,
+
+        results,
+
+        translation:
+          results.length === 1
+            ? results[0]
+            : null
+      });
+
+    } catch (error) {
+      console.error(
+        "❌ Erreur Google Cloud Translation :",
+        error
+      );
+
+      return res.status(500).json({
+        ok: false,
+
+        error:
+          "La traduction est momentanément indisponible.",
+
+        details:
+          NODE_ENV ===
+          "development"
+            ? error.message
+            : undefined
+      });
+    }
+  }
+);
+
+/*
+=====================================================
+TEST RÉEL GOOGLE CLOUD
 =====================================================
 */
 
@@ -363,33 +1446,34 @@ app.get(
   "/api/translation/test",
   async (req, res) => {
     try {
-      const parent =
-        `projects/${PROJECT_ID}/locations/${LOCATION}`;
-
       const [response] =
-        await translationClient.translateText({
-          parent,
+        await translationClient
+          .translateText({
+            parent:
+              PARENT,
 
-          contents: [
-            "Bienvenue sur MaliPay"
-          ],
+            contents: [
+              "Bienvenue sur MaliPay"
+            ],
 
-          mimeType:
-            "text/plain",
+            mimeType:
+              "text/plain",
 
-          sourceLanguageCode:
-            "fr",
+            sourceLanguageCode:
+              "fr",
 
-          targetLanguageCode:
-            "en"
-        });
+            targetLanguageCode:
+              "en"
+          });
 
       const translation =
-        response.translations?.[0];
+        response
+          .translations?.[0];
 
       if (
         !translation ||
-        typeof translation.translatedText !==
+        typeof translation
+          .translatedText !==
           "string"
       ) {
         throw new Error(
@@ -418,7 +1502,7 @@ app.get(
 
     } catch (error) {
       console.error(
-        "❌ Erreur Google Cloud Translation :",
+        "❌ Erreur du test Google Cloud :",
         error
       );
 
@@ -426,10 +1510,13 @@ app.get(
         ok: false,
 
         error:
-          "La connexion à Google Cloud Translation a échoué.",
+          "Le test Google Cloud Translation a échoué.",
 
         details:
-          error.message
+          NODE_ENV ===
+          "development"
+            ? error.message
+            : undefined
       });
     }
   }
@@ -457,7 +1544,12 @@ GESTION DES ERREURS EXPRESS
 */
 
 app.use(
-  (error, req, res, next) => {
+  (
+    error,
+    req,
+    res,
+    next
+  ) => {
     console.error(
       "❌ Erreur interne du serveur de traduction :",
       error
@@ -465,6 +1557,33 @@ app.use(
 
     if (res.headersSent) {
       return next(error);
+    }
+
+    if (
+      error instanceof
+      SyntaxError
+    ) {
+      return res.status(400).json({
+        ok: false,
+
+        error:
+          "Le corps JSON de la requête est invalide."
+      });
+    }
+
+    if (
+      String(
+        error.message || ""
+      ).includes(
+        "origine n’est pas autorisée"
+      )
+    ) {
+      return res.status(403).json({
+        ok: false,
+
+        error:
+          "Cette origine n’est pas autorisée."
+      });
     }
 
     return res.status(500).json({
@@ -482,22 +1601,27 @@ DÉMARRAGE DU SERVEUR
 =====================================================
 */
 
-const server = app.listen(
-  PORT,
-  () => {
-    console.log(
-      `✅ Serveur MaliPay Traduction démarré sur le port ${PORT}`
-    );
+const server =
+  app.listen(
+    PORT,
+    () => {
+      console.log(
+        `✅ Serveur MaliPay Traduction démarré sur le port ${PORT}`
+      );
 
-    console.log(
-      `✅ Projet Google Cloud configuré : ${PROJECT_ID}`
-    );
+      console.log(
+        `✅ Projet Google Cloud : ${PROJECT_ID}`
+      );
 
-    console.log(
-      `✅ Localisation Google Cloud : ${LOCATION}`
-    );
-  }
-);
+      console.log(
+        `✅ Localisation Google Cloud : ${LOCATION}`
+      );
+
+      console.log(
+        `✅ Environnement : ${NODE_ENV}`
+      );
+    }
+  );
 
 /*
 =====================================================
