@@ -537,6 +537,23 @@ const translationCache =
 const languagesCache =
   new Map();
 
+/*
+=====================================================
+REQUÊTES DE TRADUCTION EN COURS
+
+Empêche plusieurs appels Google simultanés pour
+exactement la même traduction.
+
+Exemple :
+- deux utilisateurs demandent "Envoyer" en anglais ;
+- le premier appel interroge Google ;
+- le second attend le même résultat.
+=====================================================
+*/
+
+const pendingTranslationRequests =
+  new Map();
+
 function createTranslationCacheKey({
   text,
   sourceLanguage,
@@ -607,6 +624,248 @@ function saveTranslationCache(
     createdAt: Date.now(),
     value
   });
+}
+
+/*
+=====================================================
+NETTOYAGE AUTOMATIQUE DES CACHES
+
+Les anciennes entrées sont supprimées régulièrement,
+même lorsqu’elles ne sont plus consultées.
+=====================================================
+*/
+
+function cleanupExpiredCacheEntries(
+  cache,
+  ttl
+) {
+  const now =
+    Date.now();
+
+  let deletedEntries =
+    0;
+
+  for (
+    const [
+      key,
+      entry
+    ] of cache
+  ) {
+    if (
+      !entry ||
+      now -
+        Number(entry.createdAt || 0) >
+        ttl
+    ) {
+      cache.delete(key);
+
+      deletedEntries += 1;
+    }
+  }
+
+  return deletedEntries;
+}
+
+const cacheCleanupInterval =
+  setInterval(
+    () => {
+      const removedTranslations =
+        cleanupExpiredCacheEntries(
+          translationCache,
+          TRANSLATION_CACHE_TTL
+        );
+
+      const removedLanguages =
+        cleanupExpiredCacheEntries(
+          languagesCache,
+          LANGUAGE_CACHE_TTL
+        );
+
+      /*
+      Ce journal apparaît uniquement lorsqu’une
+      véritable suppression a été effectuée.
+      */
+      if (
+        removedTranslations > 0 ||
+        removedLanguages > 0
+      ) {
+        console.log(
+          "🧹 Nettoyage des caches MaliPay :",
+          {
+            traductionsSupprimées:
+              removedTranslations,
+
+            languesSupprimées:
+              removedLanguages,
+
+            traductionsRestantes:
+              translationCache.size,
+
+            languesRestantes:
+              languagesCache.size
+          }
+        );
+      }
+    },
+
+    60 * 60 * 1000
+  );
+
+cacheCleanupInterval.unref();
+
+/*
+=====================================================
+TRADUCTION GOOGLE MUTUALISÉE
+
+Une même traduction déjà en cours n’est jamais
+envoyée une deuxième fois à Google Cloud.
+=====================================================
+*/
+
+async function translateOneTextWithSharedRequest({
+  text,
+  sourceLanguage,
+  targetLanguage,
+  mimeType
+}) {
+  const cacheKey =
+    createTranslationCacheKey({
+      text,
+      sourceLanguage,
+      targetLanguage,
+      mimeType
+    });
+
+  /*
+  Vérifier une dernière fois le cache.
+  */
+  const cachedResult =
+    getValidCacheValue(
+      translationCache,
+      cacheKey,
+      TRANSLATION_CACHE_TTL
+    );
+
+  if (cachedResult) {
+    return {
+      ...cachedResult,
+      fromCache: true
+    };
+  }
+
+  /*
+  Une traduction identique est déjà en cours.
+  Attendre son résultat au lieu de rappeler Google.
+  */
+  if (
+    pendingTranslationRequests.has(
+      cacheKey
+    )
+  ) {
+    const pendingResult =
+      await pendingTranslationRequests.get(
+        cacheKey
+      );
+
+    return {
+      ...pendingResult,
+      fromCache: false,
+      sharedRequest: true
+    };
+  }
+
+  const translationPromise =
+    (async () => {
+      try {
+        const request = {
+          parent:
+            PARENT,
+
+          contents: [
+            text
+          ],
+
+          mimeType,
+
+          targetLanguageCode:
+            targetLanguage
+        };
+
+        if (sourceLanguage) {
+          request.sourceLanguageCode =
+            sourceLanguage;
+        }
+
+        const [response] =
+          await translationClient
+            .translateText(request);
+
+        const translation =
+          response.translations?.[0];
+
+        if (
+          !translation ||
+          typeof translation
+            .translatedText !==
+            "string"
+        ) {
+          throw new Error(
+            "Google Cloud n’a retourné aucune traduction."
+          );
+        }
+
+        const result = {
+          originalText:
+            text,
+
+          translatedText:
+            translation.translatedText ||
+            text,
+
+          detectedLanguage:
+            translation
+              .detectedLanguageCode ||
+            sourceLanguage ||
+            "",
+
+          sourceLanguage:
+            sourceLanguage ||
+            translation
+              .detectedLanguageCode ||
+            "",
+
+          targetLanguage,
+
+          fromCache:
+            false,
+
+          sharedRequest:
+            false,
+
+          skipped:
+            false
+        };
+
+        saveTranslationCache(
+          cacheKey,
+          result
+        );
+
+        return result;
+
+      } finally {
+        pendingTranslationRequests.delete(
+          cacheKey
+        );
+      }
+    })();
+
+  pendingTranslationRequests.set(
+    cacheKey,
+    translationPromise
+  );
+
+  return await translationPromise;
 }
 
 /*
@@ -897,11 +1156,28 @@ app.get(
       location:
         LOCATION,
 
-      translationCacheEntries:
+            translationCacheEntries:
         translationCache.size,
 
       languagesCacheEntries:
         languagesCache.size,
+
+      pendingTranslationRequests:
+        pendingTranslationRequests.size,
+
+      limits: {
+        maximumTextsPerRequest:
+          MAX_TEXTS_PER_REQUEST,
+
+        maximumCharactersPerText:
+          MAX_CHARACTERS_PER_TEXT,
+
+        maximumTotalCharacters:
+          MAX_TOTAL_CHARACTERS,
+
+        maximumRequestsPerMinute:
+          RATE_LIMIT_MAX_REQUESTS
+      },
 
       timestamp:
         new Date().toISOString()
@@ -1300,16 +1576,18 @@ return res.status(200).json({
 });
       }
 
-      const results =
+            const results =
         new Array(texts.length);
 
-      const missingTexts = [];
-
-      const missingIndexes = [];
-
       /*
-      Vérification du cache.
+      Regroupe les occurrences identiques.
+
+      Exemple :
+      si "Confirmer" apparaît trois fois dans le lot,
+      Google ne le reçoit qu’une seule fois.
       */
+      const textGroups =
+        new Map();
 
       texts.forEach(
         (
@@ -1340,14 +1618,37 @@ return res.status(200).json({
             return;
           }
 
-          missingTexts.push(text);
+          if (
+            !textGroups.has(
+              cacheKey
+            )
+          ) {
+            textGroups.set(
+              cacheKey,
+              {
+                text,
+                cacheKey,
+                indexes: []
+              }
+            );
+          }
 
-          missingIndexes.push({
-            index,
-            cacheKey
-          });
+          textGroups
+            .get(cacheKey)
+            .indexes
+            .push(index);
         }
       );
+
+      const missingGroups =
+        Array.from(
+          textGroups.values()
+        );
+
+      const missingTexts =
+        missingGroups.map(
+          group => group.text
+        );
 
       /*
       Une seule demande Google pour tous
@@ -1390,23 +1691,25 @@ return res.status(200).json({
           );
         }
 
-        googleTranslations.forEach(
+                googleTranslations.forEach(
           (
             translation,
             responseIndex
           ) => {
-            const {
-              index,
-              cacheKey
-            } =
-              missingIndexes[
+            const group =
+              missingGroups[
                 responseIndex
               ];
 
-            const originalText =
-              missingTexts[
-                responseIndex
-              ];
+            if (!group) {
+              return;
+            }
+
+            const {
+              text: originalText,
+              cacheKey,
+              indexes
+            } = group;
 
             const result = {
               originalText,
@@ -1433,12 +1736,22 @@ return res.status(200).json({
               fromCache:
                 false,
 
+              sharedRequest:
+                indexes.length > 1,
+
               skipped:
                 false
             };
 
-            results[index] =
-              result;
+            /*
+            Réutiliser la même traduction pour toutes
+            les occurrences identiques du lot.
+            */
+            indexes.forEach(index => {
+              results[index] = {
+                ...result
+              };
+            });
 
             saveTranslationCache(
               cacheKey,
@@ -1729,6 +2042,15 @@ function shutdown(signal) {
   console.log(
     `\n⚠️ Signal ${signal} reçu. Arrêt du serveur...`
   );
+
+    /*
+  Arrêter proprement les tâches périodiques.
+  */
+  clearInterval(
+    cacheCleanupInterval
+  );
+
+  pendingTranslationRequests.clear();
 
   server.close(() => {
     console.log(
