@@ -450,16 +450,45 @@ function translationRateLimiter(
   );
 
   if (
-    counter.count >
-    RATE_LIMIT_MAX_REQUESTS
-  ) {
-    return res.status(429).json({
-      ok: false,
+  counter.count >
+  RATE_LIMIT_MAX_REQUESTS
+) {
+  const elapsedTime =
+    now - counter.startedAt;
 
-      error:
-        "Trop de demandes de traduction. Réessaie dans quelques instants."
-    });
-  }
+  const remainingTime =
+    Math.max(
+      1,
+      Math.ceil(
+        (
+          RATE_LIMIT_WINDOW -
+          elapsedTime
+        ) / 1000
+      )
+    );
+
+  /*
+  Le dashboard pourra lire cet en-tête
+  et attendre la bonne durée avant de recommencer.
+  */
+  res.set(
+    "Retry-After",
+    String(remainingTime)
+  );
+
+  return res.status(429).json({
+    ok: false,
+
+    status:
+      429,
+
+    retryAfter:
+      remainingTime,
+
+    error:
+      `Trop de demandes de traduction. Réessaie dans ${remainingTime} secondes.`
+  });
+}
 
   return next();
 }
@@ -1235,21 +1264,40 @@ app.post(
               true
           }));
 
-        return res.status(200).json({
-          ok: true,
+        const singleUnchangedResult =
+  unchangedResults.length === 1
+    ? unchangedResults[0]
+    : null;
 
-          count:
-            unchangedResults.length,
+const unchangedTexts =
+  unchangedResults.map(result =>
+    String(
+      result?.translatedText || ""
+    )
+  );
 
-          results:
-            unchangedResults,
+return res.status(200).json({
+  ok: true,
 
-          translation:
-            unchangedResults.length ===
-            1
-              ? unchangedResults[0]
-              : null
-        });
+  count:
+    unchangedResults.length,
+
+  translatedText:
+    singleUnchangedResult
+      ?.translatedText || "",
+
+  translatedTexts:
+    unchangedTexts,
+
+  translations:
+    unchangedResults,
+
+  results:
+    unchangedResults,
+
+  translation:
+    singleUnchangedResult
+});
       }
 
       const results =
@@ -1400,19 +1448,67 @@ app.post(
         );
       }
 
-      return res.status(200).json({
-        ok: true,
+      /*
+Compatibilité MaliPay Dashboard :
 
-        count:
-          results.length,
+- translatedText fournit directement la traduction
+  lorsque la requête ne contient qu’un seul texte ;
 
-        results,
+- translation conserve l’objet détaillé historique ;
 
-        translation:
-          results.length === 1
-            ? results[0]
-            : null
-      });
+- translations fournit une liste simple de textes traduits ;
+
+- results conserve toutes les informations détaillées.
+
+Ainsi, les anciennes et les nouvelles versions
+du dashboard restent compatibles.
+*/
+const singleResult =
+  results.length === 1
+    ? results[0]
+    : null;
+
+const translatedTexts =
+  results.map(result =>
+    String(
+      result?.translatedText || ""
+    )
+  );
+
+return res.status(200).json({
+  ok: true,
+
+  count:
+    results.length,
+
+  /*
+  Champ direct attendu par le dashboard.
+  */
+  translatedText:
+    singleResult?.translatedText || "",
+
+  /*
+  Tableau simple utilisable pour les traductions groupées.
+  */
+  translatedTexts,
+
+  /*
+  Compatibilité avec le format pluriel.
+  */
+  translations:
+    results,
+
+  /*
+  Résultats détaillés historiques.
+  */
+  results,
+
+  /*
+  Objet détaillé lorsqu’un seul texte est traduit.
+  */
+  translation:
+    singleResult
+});
 
     } catch (error) {
       console.error(
